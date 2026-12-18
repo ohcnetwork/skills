@@ -11,7 +11,19 @@ Templates are Jinja2 HTML rendered in a locked-down **ImmutableSandboxedEnvironm
 
 Before creating a template, read the example templates in `~/.claude/skills/care-report-templates/examples/` for real-world patterns, and the [Gotchas](#gotchas) — most broken templates hit one of them.
 
-Source of truth: `care/emr/reports/context_builder/data_points/*.py` in the CARE backend (each `Field(...)` is a datapoint; `filterset_class` lists the filters). Field lists below match upstream `develop` as of 2026-11 (ENG-513).
+Source of truth: `care/emr/reports/context_builder/data_points/*.py` in the CARE backend (each `Field(...)` is a datapoint; `filterset_class` lists the filters). Field lists below match upstream `develop` as of 2026-12-18 (ENG-737 questionnaire revisions, ENG-1400 durations).
+
+**If no datapoint holds it, say it isn't possible, and stop.** When a request needs data that no field below provides (when unsure, check the datapoint source on the latest backend `develop`), tell the user plainly: the report can't show it, which datapoint is missing, and that adding it is a backend change. Don't offer or build a workaround:
+- reading builder internals (`di.context`, raw JSON): the sandbox blocks them, and a test that lets them through is a false pass
+- deriving facts the record doesn't hold, e.g. a course's end date from `authored_on` + duration
+- parsing a display string back into parts: its format changes with the backend (`duration` gained ranges and dates in ENG-1400)
+- changing anything outside the template (frontend code that copies values into notes, extra form fields) to get the data in: that writes report formatting into clinical records
+
+**If the request is unclear, ask before writing.** Don't guess and fix it over rounds of "X is missing". Ask all the questions at once, each with the default you'd pick, and get the answers before you start. Typical gaps:
+- which form slugs the report reads, and their definitions (ask for the form JSON)
+- which section each question goes in, and what to do with questions the request doesn't mention: show them in a catch-all or leave them out
+- what a loose term means: "generic only", "same design as the ENT report", "time optimized"
+- conditional rows: e.g. whether admission details show only when "Admission Recommended" is Yes
 
 ---
 
@@ -230,12 +242,14 @@ Root variable: `account`
 
 Only **completed** responses are returned, newest first. An unknown slug returns an empty list (no error).
 
+**One slug can mean several forms.** Slugs are unique only within a form's scope (instance, facility, facility organization or user), so the filter returns responses to every form with that slug, e.g. an instance form and a facility's own copy. Forms are also revisioned: editing a form's questions creates a new revision, and each response renders against the revision it was filled on (`title`, `description` and every `question`). Two responses under one slug can have different labels, codes and question ids, so never match questions by position.
+
 Each questionnaire response has:
 
 | Field | Type |
 |-------|------|
-| `title` | string (questionnaire title) |
-| `description` | string (questionnaire description) |
+| `title` | string (title of the form revision the response was filled on) |
+| `description` | string (same revision's description) |
 | `responses` | iterable — see below (rebuilt on every access: bind it or iterate once) |
 | `updated_by` | single: `.full_name`, `.id` |
 
@@ -250,7 +264,7 @@ Each response item has:
 
 Question dict keys: `id`, `link_id`, `text`, `type`, `code` (`code`/`system`/`display`), `unit` (`code`/`system`/`display`), `description`, `repeats`, `answer_option`, `questions` (children of a group). Types: `string`, `text`, `integer`, `decimal`, `boolean`, `date`, `dateTime`, `time`, `choice`, `quantity`, `url`, `group`, `display`, `structured`.
 
-**Identify questions by `code` when they're coded, otherwise by normalized label.** `code.code` (LOINC/SNOMED) means the same thing across every form that uses it. Labels get edited and contain typos, punctuation (`"Admission recommended?"`) and Unicode (`SpO₂`), so normalize them once (`| lower | trim`) and match keywords, not exact strings, unless the label is a short fixed term. Don't key on `id`/`link_id`: they're per-form and change whenever a form is rebuilt.
+**Identify questions by `code` when they're coded, otherwise by normalized label.** `code.code` (LOINC/SNOMED) means the same thing across every form that uses it. Labels get edited and contain typos, punctuation (`"Admission recommended?"`) and Unicode (`SpO₂`), so normalize them once (`| lower | trim`) and match keywords, not exact strings, unless the label is a short fixed term. Don't key on `id`/`link_id`: they're per-form, change whenever a form is rebuilt, and can differ between revisions of one form.
 
 What `qr.responses` does and doesn't contain:
 
@@ -296,7 +310,7 @@ Use `.get('values')`, never `resp.answer.values` — that resolves to the dict's
 |-------|---------|
 | `dosage` | "2 tablet" |
 | `frequency` | "3 times every 1 day" |
-| `duration` | "2 d" |
+| `duration` | `bounds_duration` `"5 d"`, else range `"5-7 d"` / `"5 d - 2 wk"`, else dates `"02/01/2026 to 08/01/2026"` / `"From 02/01/2026"` / `"Until 08/01/2026"`; `""` if unset. Print it alone: `"for {{ di.duration }}"` reads "for From 02/01/2026" |
 | `site` | string |
 | `method` | "Injection" |
 | `route` | "Oral" |
@@ -434,7 +448,7 @@ Querysets support `.filter(**kwargs)` which applies Django-filter backends at th
 | `date` | `{{ value \| date }}` or `{{ value \| date("%Y-%m-%d") }}` | `%d/%m/%Y` | Parses ISO strings or datetime objects. Converts to IST via `localtime()` |
 | `datetime` | `{{ value \| datetime }}` or `{{ value \| datetime("%d/%m/%Y %I:%M %p") }}` | `%d/%m/%Y %I:%M %p` | Same parsing + IST conversion |
 | `time` | `{{ value \| time }}` | `%I:%M %p` | Same parsing + IST conversion |
-| `currency` | `{{ value \| currency }}` or `{{ value \| currency("$") }}` | `₹` | Indian comma grouping: `₹1,23,456.78` |
+| `currency` | `{{ value \| currency }}` or `{{ value \| currency("$") }}` | `₹` | Indian comma grouping: `₹1,23,456.78`. Non-numeric input is printed unchanged |
 | `phone` | `{{ value \| phone }}` | — | Formats `+91` or 10-digit Indian numbers |
 
 **Date/time fields from context** (e.g., `encounter.start_time`, `charge_item.created_date`) are aware UTC datetime strings. Piping through `| datetime` or `| date` converts to IST automatically.
@@ -552,11 +566,11 @@ Every attribute access on a context **rebuilds** the nested context, and some re
 - identifier `.config`: one `PatientIdentifierConfig` query per access
 - any queryset (`encounter.diagnoses`, `account.charge_items`, …): re-queried on every iteration, and every `.filter()` adds an unfiltered fetch (see [Queryset Filtering](#queryset-filtering))
 - `account.category_charge_items_summary.category_charge_items`: recomputes the whole category summary each access
-- each questionnaire response: `qr.responses` loads its questionnaire, and `qr.updated_by` loads its author — one query each, **per response**
+- each questionnaire response: `qr.updated_by` loads its author (one query **per response**), and a response filled on an older form revision loads that revision again on every `qr.title`, `qr.description` and `qr.responses` access
 
 So bind once (`{% set patient = encounter.patient %}`, `{% set u = member.user %}`), `| list` any queryset you touch more than once, and only read `qr.updated_by` if you print it.
 
-Measured on real local data (2026-11, upstream develop). Medians per render over the 20 most questionnaire-heavy encounters (up to 85 responses) and all 92 accounts. Local DB round trips are nearly free, so **query counts** are what carries over to production; times show the relative cost.
+Measured on real local data (2026-11, upstream develop, before ENG-737 added `select_related("questionnaire")`, so the questionnaire rows now cost fewer queries). Medians per render over the 20 most questionnaire-heavy encounters (up to 85 responses) and all 92 accounts. Local DB round trips are nearly free, so **query counts** are what carries over to production; times show the relative cost.
 
 | Pattern | Queries | Time |
 |---------|---------|------|
@@ -570,11 +584,13 @@ Measured on real local data (2026-11, upstream develop). Medians per render over
 
 Materializing questionnaire answers once is what makes the difference (12–16× at 40 sections). Classify-once runs at the same speed as a `qr_cache` that is rescanned per section (slightly flatter as sections grow); its real benefit is that section rules can't drift.
 
-Backend fixes that would help every template (measured by patching in-process): checking `isinstance(val, Field)` before truth-testing in `ContextBuilderBase.__getattribute__` removes the extra unfiltered fetch (discharge summary example 26 → 20 queries). `select_related("questionnaire", "updated_by")` in `QuestionnaireContextBuilder.get_context` removes the per-response queries (classify-once 16 → 5).
+Backend fixes that would help every template (measured by patching in-process): checking `isinstance(val, Field)` before truth-testing in `ContextBuilderBase.__getattribute__` removes the extra unfiltered fetch (discharge summary example 26 → 20 queries). `select_related("questionnaire", "updated_by")` in `QuestionnaireContextBuilder.get_context` removed the per-response queries (classify-once 16 → 5); develop now has the `questionnaire` half.
 
 ### Preview vs. real render
 
 The template-editor preview renders **sample data**: every field shows its preview value, and every queryset/`.filter()` yields 1–4 random sample rows **regardless of the filter arguments**. A preview proves the template parses and every path it touches exists — not that filters, empty states, or null objects (no primary encounter, no care team) behave. Reason those through with the Gotchas above.
+
+First pull the latest `develop` of the backend (`care`) and frontend (`care_fe`); an older local checkout gives answers that no longer hold. Test outside the editor with that backend's own `TemplateEngine`, not a plain Jinja2 sandbox with mock dicts. A plain `SandboxedEnvironment` isn't `ReportSandbox`: it lets builder internals like `.context` through. Mock dicts don't behave like context builders (truthiness, `.filter()`, decimals as strings), and they hold only the questions you already mapped, so they can't reveal a missed one.
 
 Questionnaire previews are especially thin: every sample response is the same question (`Systolic Blood Pressure`, type `decimal`, answer `123`). So any section that picks answers by label or code renders **empty** in preview, and only a catch-all section fills.
 
@@ -586,7 +602,7 @@ When writing, reviewing or debugging a template, go through this list. Each item
 2. **Empty values:** `or "-"` rather than `| default("-")`; `| first` is followed by `| default(none)`; booleans compare against `"True"`/`"False"`.
 3. **Questionnaires:**
    - every answer goes through one `answer_text()` (coded and boolean answers included)
-   - questions are matched by `code` where coded, otherwise by normalized label (never `id`/`link_id`)
+   - questions are matched by `code` where coded, otherwise by normalized label (never `id`/`link_id`, never position: labels differ between form revisions and between forms sharing a slug)
    - slugs are unique
    - nothing assumes structured or empty answers are present
 4. **One source of truth:** each "which section does this belong to" rule exists once. A catch-all section should be "rows nobody claimed", not a second copy of every rule.
